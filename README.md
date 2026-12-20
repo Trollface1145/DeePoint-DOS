@@ -2,7 +2,7 @@
 
 ![Status](https://img.shields.io/badge/Status-V0.0.10--DPFS-brightgreen)
 ![Language](https://img.shields.io/badge/Language-x86%20Assembly-blue)
-![License](https://img.shields.io/badge/GPLv3)
+[![License](https://img.shields.io/github/license/Trollface1145/DeePoint-DOS?style=flat-square&color=2563EB)](LICENSE)
 
 > **“这是我的磁盘操作系统，使用汇编语言开发的。”**
 

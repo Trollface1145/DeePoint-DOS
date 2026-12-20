@@ -2,7 +2,7 @@
 
 ![Status](https://img.shields.io/badge/Status-V0.0.10--DPFS-brightgreen)
 ![Language](https://img.shields.io/badge/Language-x86%20Assembly-blue)
-![License](https://img.shields.io/badge/License-MIT-orange)
+![License](https://img.shields.io/badge/GPLv3)
 
 > **“这是我的磁盘操作系统，使用汇编语言开发的。”**
 
@@ -87,7 +87,7 @@ A:\DOCS> cat A:\DOCS\NOTE.TXT
 - [ ] 加入`cd`/`dir`等DOS命令
 
 ##  开源协议
-本项目基于 [MIT License](LICENSE) 开源。欢迎对底层感兴趣的朋友提交 Issue 或 Pull Request！
+本项目基于 [ GNU General Public License v3.0](LICENSE) 开源。欢迎对底层感兴趣的朋友提交 Issue 或 Pull Request！
 
 ## 鸣谢
 Deep Seek

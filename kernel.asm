@@ -21,6 +21,7 @@ cmd_echo_off db 'echo off'
 cmd_echo_on  db 'echo on'
 cmd_shutdown db 'shutdown'
 cmd_reboot   db 'reboot'
+cmd_fs      db 'fs'
 cmd_v       db 'deepoint -v'
 
 bad_msg     db 13, 10, 'Bad command or file name', 0
@@ -33,7 +34,7 @@ msg_ctrl_c  db '^C', 13, 10, 0
 
 version_msg db 13, 10, 'Copyright(C)2026 Creative Gear', 13, 10
             db 'All rights reserved', 13, 10
-            db 'V0.0.9 (Snake Unlocked!)', 13, 10, 0
+            db 'V0.0.10.000-261121-V', 13, 10, 0
 
 help_msg    db 13, 10, 'Available commands:', 13, 10
             db '  help          - Show this help', 13, 10
@@ -49,6 +50,7 @@ help_msg    db 13, 10, 'Available commands:', 13, 10
             db '  echo off/on   - Hide/Show prompt', 13, 10
             db '  shutdown      - Power off the system', 13, 10
             db '  reboot        - Restart the system', 13, 10
+            db '  fs            - Enter DPFS file shell', 13, 10
             db '  deepoint -v   - Show version info', 13, 10, 0
 
 msg_echo_off db 13, 10, 'Echo is off.', 13, 10, 0
@@ -260,6 +262,12 @@ main_loop:
     repe cmpsb
     je cmd_echo_handler
 
+    mov si, cmd_fs
+    mov di, buffer
+    mov cx, 2
+    repe cmpsb
+    je fs_loop
+
     mov si, cmd_v
     mov di, buffer
     mov cx, 11
@@ -269,6 +277,8 @@ main_loop:
     mov si, bad_msg
     call print_str
     jmp main_loop
+
+%include "fs.asm"
 
 ; ============== 命令实现 ==============
 cmd_guess_handler:

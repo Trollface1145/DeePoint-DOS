@@ -1,6 +1,6 @@
 # DeePoint DOS
 
-![Status](https://img.shields.io/badge/Status-V0.0.3--Unlocked-brightgreen)
+![Status](https://img.shields.io/badge/Status-V0.0.10--DPFS-brightgreen)
 ![Language](https://img.shields.io/badge/Language-x86%20Assembly-blue)
 ![License](https://img.shields.io/badge/License-MIT-orange)
 
@@ -9,7 +9,7 @@
 DeePoint DOS 是一个面向 16 位实模式的轻量级操作系统，由一位 12 岁的初中生在业余时间手搓完成。它不依赖现代操作系统框架，基于 NASM 编译，支持从 1.44MB 软盘（Floppy）直接引导启动。
 
 
-##  已解锁特性（V0.0.3）
+##  已解锁特性（V0.0.10）
 
 - [x] **纯手搓 MBR 引导扇区**：使用 CHS 物理读取，精准加载软盘第二扇区（LBA 1）到内存 `0x7E00`。
 - [x] **引导与内核分离架构**：突破 512 字节限制，引导器只负责搬运，内核负责业务逻辑。
@@ -18,6 +18,7 @@ DeePoint DOS 是一个面向 16 位实模式的轻量级操作系统，由一位
 - [x] **防溢出保护**：在输入循环中加入了缓冲区溢出检查（最多 62 字符）。
 - [x] 加入了`help`、`clear`、`echo`命令
 - [x] 添加了石头剪刀布(rps),猜数字(guess)等游戏
+- [x] 内核内置 DPFS 文件系统：支持盘符 `A:`、多级路径、扩展名，以及 `ls`、`cd`、`touch`、`mkdir`、`write`、`cat`、`leek`、`rm`、`pwd` 和 `exit`
 
 ##  开发环境与构建
 
@@ -43,6 +44,20 @@ DeePoint DOS 是一个面向 16 位实模式的轻量级操作系统，由一位
 | `run_os.bat` | 一键构建与点火脚本 |
 | `write_disk.ps1` | 用 PowerShell 精准将二进制写入软盘镜像的指定偏移 |
 | `test_floppy.img` | 构建产物：1.44MB 软盘镜像（由脚本生成，不推荐上传仓库） |
+
+### DPFS 文件 Shell
+
+在 DeePoint 主提示符输入 `fs` 进入文件 Shell。文件名最长 16 字节（可带扩展名，例如 `NOTE.TXT`），支持根目录和多级目录：
+
+```text
+A:\> mkdir DOCS
+A:\> cd DOCS
+A:\DOCS> touch NOTE.TXT
+A:\DOCS> leek NOTE.TXT
+A:\DOCS> cat A:\DOCS\NOTE.TXT
+```
+
+`leek <path>` 打开简易文本编辑器，最多编辑一个 512 字节磁盘扇区；Ctrl+S 保存，Esc 取消。DPFS 使用软盘的目录区和数据区，容量受 1.44MB 镜像大小限制。
 
 ##  DeePoint 系统架构与理论
 

@@ -12,13 +12,13 @@ start:
 
     mov [boot_drive], dl
 
-    ; 读取 18 个扇区（约 9KB）的内核到 0x7E00
+    ; 读取当前磁道剩余的 17 个扇区，避免 BIOS CHS 跨磁道读失败
     mov ax, 0x0000
     mov es, ax
     mov bx, 0x7E00
 
     mov ah, 0x02
-    mov al, 18          ; 读取 18 个扇区（一个磁道）
+    mov al, 17
     mov ch, 0           ; 柱面 0
     mov cl, 2           ; 扇区 2（LBA 1）
     mov dh, 0           ; 磁头 0

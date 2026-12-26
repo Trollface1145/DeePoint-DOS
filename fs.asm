@@ -1,4 +1,10 @@
 ; ============== 内核内 DPFS 文件系统 ==============
+
+; leek 键盘诊断开关：1 = 左下角打印 KEY=扫描码:ASCII，0 = 关闭（默认）
+; 临时开启不必改源码：nasm -D LEEK_DIAG=1 ...
+%ifndef LEEK_DIAG
+%define LEEK_DIAG 0
+%endif
 fs_loop:
     mov word [fs_cwd_id], 0
     mov byte [fs_cwd_path], 'A'
@@ -8,6 +14,9 @@ fs_loop:
     mov si, fs_welcome
     call print_str
 fs_loop_prompt:
+    call build_prompt           ; DeePoint@<级别>*<用户名><标识符>
+    mov si, prompt_buf
+    call print_str
     mov si, fs_cwd_path
     call print_str
     mov si, fs_prompt_suffix
@@ -160,6 +169,11 @@ fs_loop_exit:
     mov si, fs_exit_msg
     call print_str
     jmp main_loop
+
+fs_denied:
+    mov si, msg_denied
+    call print_str
+    jmp fs_loop_prompt
 
 fs_help:
     mov si, fs_help_msg
@@ -555,6 +569,8 @@ fs_free_done:
     ret
 
 fs_touch:
+    call sec_need_user
+    jc fs_denied
     call fs_copy_name
     call fs_resolve_parent
     jc fs_not_found
@@ -586,6 +602,8 @@ fs_touch:
     jmp fs_loop_prompt
 
 fs_mkdir:
+    call sec_need_user
+    jc fs_denied
     call fs_copy_name
     call fs_resolve_parent
     jc fs_not_found
@@ -617,6 +635,8 @@ fs_mkdir:
     jmp fs_loop_prompt
 
 fs_rm:
+    call sec_need_user
+    jc fs_denied
     call fs_copy_name
     call fs_resolve_parent
     jc fs_not_found
@@ -673,6 +693,8 @@ fs_cat_next:
     jmp fs_loop_prompt
 
 fs_write:
+    call sec_need_user
+    jc fs_denied
     call fs_copy_name
     call fs_resolve_parent
     jc fs_not_found
@@ -740,7 +762,7 @@ fs_write_scan_next:
     cmp dx, 128
     jb fs_write_scan_sector_loop
 
-    cmp ax, 2879
+    cmp ax, 2699
     jae fs_no_space
     mov [fs_selected_lba], ax
     mov bx, fs_data
@@ -777,6 +799,8 @@ fs_write_scan_next:
     jmp fs_loop_prompt
 
 fs_leek:
+    call sec_need_user
+    jc fs_denied
     mov byte [fs_new_entry], 0
     call fs_copy_name
     call fs_resolve_parent
@@ -825,25 +849,229 @@ fs_leek_empty_existing:
 fs_leek_begin:
     mov si, fs_leek_msg
     call print_str
+
+    ; 编辑缓冲区先清零，避免旧扇区尾部残留字节被保存。
+    mov di, fs_data
+    mov cx, 512
+    xor al, al
+    rep stosb
+
+    ; 已有文件：从数据扇区重新读取到编辑缓冲区。
+    cmp byte [fs_new_entry], 0
+    je fs_leek_load_existing
+    jmp fs_leek_reset_cursor
+
+fs_leek_load_existing:
+    mov ax, [fs_selected_lba]
+    mov bx, fs_data
+    call fs_read_lba
+    jc fs_disk_error
+
+    ; 计算旧文本长度，遇到 NUL 停止。
+    xor cx, cx
     mov si, fs_data
-fs_leek_show_existing:
+fs_leek_calc_len:
     lodsb
     test al, al
-    jz fs_leek_start_input
-    call print_char
-    jmp fs_leek_show_existing
-fs_leek_start_input:
-    mov al, 13
-    call print_char
-    mov al, 10
-    call print_char
+    jz fs_leek_len_done
+    inc cx
+    cmp cx, 511
+    jb fs_leek_calc_len
+fs_leek_len_done:
+    mov [fs_edit_len], cx
+    mov [fs_edit_pos], cx
+    jmp fs_leek_redraw
+
+fs_leek_reset_cursor:
+    mov word [fs_edit_len], 0
+    mov word [fs_edit_pos], 0
+
+fs_leek_redraw:
+    ; fs.asm 被包含在 kernel.asm 中，代码和数据都在同一 64KB 段。
+    push cs
+    pop ds
+
+    ; 清屏后重绘整个单扇区编辑区。
+    mov ah, 0x06
+    mov al, 0x00
+    mov bh, 0x07
+    mov cx, 0x0000
+    mov dx, 0x184F
+    int 0x10
+    mov ah, 0x02
+    mov bh, 0x00
+    mov dx, 0x0000
+    int 0x10
+
+    mov si, fs_leek_msg
+    call print_str
     mov si, fs_leek_prompt
     call print_str
-    mov di, fs_data
-    xor cx, cx
+    mov al, 0x0D                ; 提示单独占一行，正文从第 2 行第 0 列开始。
+    call print_char
+    mov al, 0x0A
+    call print_char
+
+    ; 记录正文起点。AH=03 会改写 CX，所以先取位置，再装循环长度。
+    mov ah, 0x03
+    mov bh, 0x00
+    int 0x10
+    mov [fs_leek_start_row], dh
+    mov [fs_leek_start_col], dl
+
+    mov si, fs_data
+    mov cx, [fs_edit_len]
+    jcxz fs_leek_draw_done
+fs_leek_draw_text:
+    lodsb
+    call print_char
+    loop fs_leek_draw_text
+fs_leek_draw_done:
+    call fs_leek_place_cursor
+    jmp fs_leek_input
+
+fs_leek_place_cursor:
+    ; 按 BIOS teletype 的真实排版推演，把硬件光标放到 fs_edit_pos 处。
+    ; 处理 0x0D/0x0A、行尾自动换行和卷屏，因此正文含 CRLF 也不会错位。
+    ; 入参：fs_leek_start_row/col（正文起点）、fs_edit_len/pos。全部寄存器保持不变。
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    mov dh, [fs_leek_start_row]
+    mov dl, [fs_leek_start_col]
+    cmp dh, 24
+    jbe .init_ok
+    mov dh, 24
+.init_ok:
+    mov si, fs_data
+    mov cx, [fs_edit_len]
+    mov bx, [fs_edit_pos]           ; BX = 距光标还需越过的字符数
+    mov byte [fs_leek_pos_saved], 0
+
+.sim_loop:
+    test bx, bx
+    jnz .consume
+    cmp byte [fs_leek_pos_saved], 0
+    jne .consume
+    mov [fs_leek_cur_row], dh       ; 光标落在这个字符格上
+    mov [fs_leek_cur_col], dl
+    mov byte [fs_leek_pos_saved], 1
+.consume:
+    jcxz .finish
+    lodsb
+    dec cx
+    test bx, bx
+    jz .char_body
+    dec bx
+.char_body:
+    cmp al, 0x0D
+    je .cr
+    cmp al, 0x0A
+    je .down
+    inc dl
+    cmp dl, 80
+    jb .sim_loop
+    xor dl, dl
+    jmp .down
+.cr:
+    xor dl, dl
+    jmp .sim_loop
+.down:
+    inc dh
+    cmp dh, 24
+    jbe .sim_loop
+    mov dh, 24
+    ; 卷屏：光标已在 pos 之后，记录下的行号要跟着上移。
+    cmp byte [fs_leek_pos_saved], 0
+    je .sim_loop
+    test bx, bx
+    jnz .sim_loop
+    cmp byte [fs_leek_cur_row], 0
+    je .sim_loop
+    dec byte [fs_leek_cur_row]
+    jmp .sim_loop
+
+.finish:
+    cmp byte [fs_leek_pos_saved], 0
+    jne .set_cursor
+    mov [fs_leek_cur_row], dh       ; 空文本或光标在末尾
+    mov [fs_leek_cur_col], dl
+.set_cursor:
+    mov dh, [fs_leek_cur_row]
+    mov dl, [fs_leek_cur_col]
+    mov bh, 0x00
+    mov ah, 0x02
+    int 0x10
+
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
 fs_leek_input:
+    push cs                     ; DS 始终等于 CS（同段），不再压栈，避免每键漏 2 字节
+    pop ds
+
+    ; 直接阻塞读取一个键。当前 QEMU/BIOS 路径可能返回 AL=00，
+    ; 但 AH 扫描码有效，因此下面用扫描码映射兜底。
     xor ah, ah
     int 0x16
+    mov bx, ax                  ; BH=扫描码，BL=ASCII。
+
+%if LEEK_DIAG
+    ; 诊断：显示原始 AH:AL（AH=扫描码，AL=BIOS 返回 ASCII）。
+    push bx
+    push cx
+    push dx
+    mov ah, 0x02
+    mov bh, 0x00
+    mov dx, 0x1800
+    int 0x10
+    mov si, fs_leek_diag_prefix
+    call print_str
+    pop dx
+    pop cx
+    pop bx
+    mov al, bh
+    call fs_leek_print_byte
+    mov al, 0x3A
+    call print_char
+    mov al, bl
+    call fs_leek_print_byte
+
+    ; 诊断把光标挪到了左下角，先把光标放回编辑位置。
+    call fs_leek_place_cursor
+%endif
+
+    mov al, bl
+    test al, al
+    jnz fs_leek_key_dispatch
+
+    ; AL=00：先处理扩展键，再用扫描码映射普通键。
+    mov al, bh
+    cmp al, 0x4B                 ; Left
+    je fs_leek_cursor_left
+    cmp al, 0x4D                 ; Right
+    je fs_leek_cursor_right
+    cmp al, 0x47                 ; Home
+    je fs_leek_cursor_home
+    cmp al, 0x4F                 ; End
+    je fs_leek_cursor_end
+    cmp al, 0x53                 ; Delete
+    je fs_leek_delete_char
+    call fs_leek_map_scan
+    test al, al
+    jz fs_leek_input
+    jmp fs_leek_key_dispatch
+
+fs_leek_key_dispatch:
     cmp al, 0x1B
     je fs_leek_cancel
     cmp al, 0x13
@@ -852,52 +1080,387 @@ fs_leek_input:
     je fs_leek_enter
     cmp al, 0x08
     je fs_leek_backspace
+    cmp al, 0x7F
+    je fs_leek_backspace
+
+    ; 可打印字符：插入到当前光标位置。
+    cmp al, 0x20
+    jb fs_leek_input
+    call fs_leek_insert_char
+    jmp fs_leek_redraw
+
+fs_leek_map_scan:
+    ; 输入 BH=扫描码，输出 AL=ASCII；未映射返回 0。BX/CX 由本函数保护。
+    push bx
+    push cx
+    mov bl, bh
+
+    ; 修饰键状态：bit0=右 Shift，bit1=左 Shift，bit2=Ctrl，bit3=Alt。
+    mov ah, 0x02
+    int 0x16
+    mov ch, al
+
+    ; Ctrl+S = 保存（0x13）。Ctrl 下的其他键暂不映射。
+    test ch, 0x04
+    jz .no_ctrl
+    cmp bl, 0x1F
+    jne .no_ctrl
+    mov al, 0x13
+    jmp fs_leek_map_done
+.no_ctrl:
+
+    ; 规则：先给 AL 赋值，再 cmp/je，跳转时 AL 已是目标字符。
+    ; 控制键。
+    mov al, 0x1B
+    cmp bl, 0x01                ; Esc
+    je fs_leek_map_done
+    mov al, 0x0D
+    cmp bl, 0x1C                ; Enter
+    je fs_leek_map_done
+    mov al, 0x08
+    cmp bl, 0x0E                ; Backspace
+    je fs_leek_map_done
+    mov al, 0x20
+    cmp bl, 0x39                ; Space
+    je fs_leek_map_done
+
+    ; 数字行 1..0。
+    mov al, '1'
+    cmp bl, 0x02
+    je fs_leek_map_done
+    mov al, '2'
+    cmp bl, 0x03
+    je fs_leek_map_done
+    mov al, '3'
+    cmp bl, 0x04
+    je fs_leek_map_done
+    mov al, '4'
+    cmp bl, 0x05
+    je fs_leek_map_done
+    mov al, '5'
+    cmp bl, 0x06
+    je fs_leek_map_done
+    mov al, '6'
+    cmp bl, 0x07
+    je fs_leek_map_done
+    mov al, '7'
+    cmp bl, 0x08
+    je fs_leek_map_done
+    mov al, '8'
+    cmp bl, 0x09
+    je fs_leek_map_done
+    mov al, '9'
+    cmp bl, 0x0A
+    je fs_leek_map_done
+    mov al, '0'
+    cmp bl, 0x0B
+    je fs_leek_map_done
+
+    ; QWERTY 字母区。
+    mov al, 'q'
+    cmp bl, 0x10
+    je fs_leek_map_done
+    mov al, 'w'
+    cmp bl, 0x11
+    je fs_leek_map_done
+    mov al, 'e'
+    cmp bl, 0x12
+    je fs_leek_map_done
+    mov al, 'r'
+    cmp bl, 0x13
+    je fs_leek_map_done
+    mov al, 't'
+    cmp bl, 0x14
+    je fs_leek_map_done
+    mov al, 'y'
+    cmp bl, 0x15
+    je fs_leek_map_done
+    mov al, 'u'
+    cmp bl, 0x16
+    je fs_leek_map_done
+    mov al, 'i'
+    cmp bl, 0x17
+    je fs_leek_map_done
+    mov al, 'o'
+    cmp bl, 0x18
+    je fs_leek_map_done
+    mov al, 'p'
+    cmp bl, 0x19
+    je fs_leek_map_done
+    mov al, 'a'
+    cmp bl, 0x1E
+    je fs_leek_map_done
+    mov al, 's'
+    cmp bl, 0x1F
+    je fs_leek_map_done
+    mov al, 'd'
+    cmp bl, 0x20
+    je fs_leek_map_done
+    mov al, 'f'
+    cmp bl, 0x21
+    je fs_leek_map_done
+    mov al, 'g'
+    cmp bl, 0x22
+    je fs_leek_map_done
+    mov al, 'h'
+    cmp bl, 0x23
+    je fs_leek_map_done
+    mov al, 'j'
+    cmp bl, 0x24
+    je fs_leek_map_done
+    mov al, 'k'
+    cmp bl, 0x25
+    je fs_leek_map_done
+    mov al, 'l'
+    cmp bl, 0x26
+    je fs_leek_map_done
+    mov al, 'z'
+    cmp bl, 0x2C
+    je fs_leek_map_done
+    mov al, 'x'
+    cmp bl, 0x2D
+    je fs_leek_map_done
+    mov al, 'c'
+    cmp bl, 0x2E
+    je fs_leek_map_done
+    mov al, 'v'
+    cmp bl, 0x2F
+    je fs_leek_map_done
+    mov al, 'b'
+    cmp bl, 0x30
+    je fs_leek_map_done
+    mov al, 'n'
+    cmp bl, 0x31
+    je fs_leek_map_done
+    mov al, 'm'
+    cmp bl, 0x32
+    je fs_leek_map_done
+
+    ; 常用标点（扫描码按 set 1 修正，ASCII 用十六进制避免引号歧义）。
+    mov al, 0x5B                ; '['
+    cmp bl, 0x1A
+    je fs_leek_map_done
+    mov al, 0x5D                ; ']'
+    cmp bl, 0x1B
+    je fs_leek_map_done
+    mov al, 0x3B                ; ';'
+    cmp bl, 0x27
+    je fs_leek_map_done
+    mov al, 0x27                ; 单引号
+    cmp bl, 0x28
+    je fs_leek_map_done
+    mov al, 0x60                ; 反引号
+    cmp bl, 0x29
+    je fs_leek_map_done
+    mov al, 0x5C                ; 反斜杠
+    cmp bl, 0x2B
+    je fs_leek_map_done
+    mov al, 0x2C                ; ','
+    cmp bl, 0x33
+    je fs_leek_map_done
+    mov al, 0x2E                ; '.'
+    cmp bl, 0x34
+    je fs_leek_map_done
+    mov al, 0x2F                ; '/'
+    cmp bl, 0x35
+    je fs_leek_map_done
+    mov al, 0x2D                ; '-'
+    cmp bl, 0x0C
+    je fs_leek_map_done
+    mov al, 0x3D                ; '='
+    cmp bl, 0x0D
+    je fs_leek_map_done
+
+    ; 未匹配的扫描码：丢弃，返回 0，不输出乱码。
+    xor al, al
+
+fs_leek_map_done:
+    ; 小写字母 + Shift => 大写。
+    cmp al, 'a'
+    jb fs_leek_map_no_shift
+    cmp al, 'z'
+    ja fs_leek_map_no_shift
+    test ch, 0x03
+    jz fs_leek_map_no_shift
+    sub al, 0x20
+fs_leek_map_no_shift:
+    pop cx
+    pop bx
+    ret
+fs_leek_cursor_left:
+    cmp word [fs_edit_pos], 0
+    je fs_leek_input
+    dec word [fs_edit_pos]
+    jmp fs_leek_redraw
+
+fs_leek_cursor_right:
+    mov ax, [fs_edit_pos]
+    cmp ax, [fs_edit_len]
+    jae fs_leek_input
+    inc word [fs_edit_pos]
+    jmp fs_leek_redraw
+
+fs_leek_cursor_home:
+    mov word [fs_edit_pos], 0
+    jmp fs_leek_redraw
+
+fs_leek_cursor_end:
+    mov ax, [fs_edit_len]
+    mov [fs_edit_pos], ax
+    jmp fs_leek_redraw
+
+fs_leek_insert_char:
+    ; 输入字符在 AL 中。缓冲区最多 511 字节，保留最后一个 NUL。
+    push ds
+    push cs
+    pop ds
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+    mov bl, al                  ; 保存输入字符，避免后面 AX 被位置值覆盖。
+
+    mov cx, [fs_edit_len]
     cmp cx, 511
-    jae fs_leek_input
+    jae fs_leek_insert_done
+
+    ; 从后向前移动 [pos, len) 到 [pos+1, len+1)。
+    mov si, fs_data
+    add si, cx
+    mov di, si
+    inc di
+    mov ax, [fs_edit_pos]
+    sub cx, ax
+    jz fs_leek_insert_write
+    std
+fs_leek_insert_move:
+    lodsb
     stosb
-    inc cx
-    mov ah, 0x0E
-    mov bx, 7
-    int 0x10
-    jmp fs_leek_input
-fs_leek_enter:
-    cmp cx, 509
-    jae fs_leek_input
-    mov al, 13
-    stosb
-    inc cx
-    mov al, 10
-    stosb
-    inc cx
-    mov al, 13
-    call print_char
-    mov al, 10
-    call print_char
-    jmp fs_leek_input
-fs_leek_backspace:
-    test cx, cx
-    jz fs_leek_input
-    dec cx
-    dec di
+    loop fs_leek_insert_move
+    cld
+fs_leek_insert_write:
+    mov di, fs_data
+    add di, [fs_edit_pos]
+    mov [di], bl
+    inc word [fs_edit_len]
+    inc word [fs_edit_pos]
+    ; 维护结尾 NUL：长度上限 511，下标 511 仍在 512 字节缓冲区内。
+    mov di, fs_data
+    add di, [fs_edit_len]
     mov byte [di], 0
-    mov al, 8
-    call print_char
-    mov al, ' '
-    call print_char
-    mov al, 8
-    call print_char
-    jmp fs_leek_input
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop ds
+    jmp fs_leek_insert_exit
+fs_leek_insert_done:
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop ds
+fs_leek_insert_exit:
+    ret
+
+fs_leek_enter:
+    ; 单扇区编辑器保留 CRLF；总长度不得超过 511。
+    mov ax, [fs_edit_len]
+    cmp ax, 509
+    jae fs_leek_input
+    mov al, 13
+    call fs_leek_insert_char
+    mov al, 10
+    call fs_leek_insert_char
+    jmp fs_leek_redraw
+
+fs_leek_backspace:
+    cmp word [fs_edit_pos], 0
+    je fs_leek_input
+    call fs_leek_delete_before
+    jmp fs_leek_redraw
+
+fs_leek_delete_char:
+    mov ax, [fs_edit_pos]
+    cmp ax, [fs_edit_len]
+    jae fs_leek_input
+    call fs_leek_delete_at
+    jmp fs_leek_redraw
+
+fs_leek_delete_before:
+    push ax
+    dec word [fs_edit_pos]
+    pop ax
+    call fs_leek_delete_at
+    ret
+
+fs_leek_delete_at:
+    ; 删除 fs_data[fs_edit_pos]，后续字节前移。
+    push ds
+    push cs
+    pop ds
+    cld
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    push di
+
+    mov cx, [fs_edit_len]
+    mov ax, [fs_edit_pos]
+    sub cx, ax
+    jz fs_leek_delete_done
+
+    mov si, fs_data
+    add si, ax
+    mov di, si
+    inc si
+fs_leek_delete_move:
+    lodsb
+    stosb
+    loop fs_leek_delete_move
+fs_leek_delete_done:
+    mov di, fs_data
+    add di, [fs_edit_len]
+    mov byte [di], 0
+    dec word [fs_edit_len]
+    pop di
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    pop ds
+    ret
+
 fs_leek_save:
+    ; 保存前确保有效文本后全部为 NUL。
+    mov di, fs_data
+    add di, [fs_edit_len]
+    mov cx, 512
+    sub cx, [fs_edit_len]
+    xor al, al
+    rep stosb
+
     mov ax, [fs_selected_lba]
     mov bx, fs_data
     call fs_write_lba
     jc fs_disk_error
+
     mov dx, [fs_entry_sector]
     mov ax, 64
     add ax, dx
     mov bx, fs_sector
     call fs_read_lba
     jc fs_disk_error
+
     mov bx, [fs_entry_offset]
     mov di, fs_sector
     add di, bx
@@ -932,6 +1495,69 @@ fs_leek_cancel:
     call print_str
     jmp fs_loop_prompt
 
+fs_leek_print_byte:
+    ; 输入 AL = 字节，输出两位十六进制。
+    ; 值放在 DL 里旋转：int 0x10 需要 BX=0x0007，不能占用 BL。
+    push ax
+    push bx
+    push cx
+    push dx
+    mov dl, al
+    mov cx, 2
+fs_leek_byte_loop:
+    rol dl, 4
+    mov al, dl
+    and al, 0x0F
+    cmp al, 10
+    jb fs_leek_byte_digit
+    add al, 'A' - 10
+    jmp fs_leek_byte_out
+fs_leek_byte_digit:
+    add al, '0'
+fs_leek_byte_out:
+    push dx
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    pop dx
+    loop fs_leek_byte_loop
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
+fs_leek_print_hex:
+    ; 输入 AX = 字，输出四位十六进制（高字节在前）。
+    push ax
+    push bx
+    push cx
+    push dx
+    mov cx, 4
+fs_leek_hex_loop:
+    rol ax, 4
+    mov dl, al
+    and dl, 0x0F
+    cmp dl, 10
+    jb fs_leek_hex_digit
+    add dl, 'A' - 10
+    jmp fs_leek_hex_out
+fs_leek_hex_digit:
+    add dl, '0'
+fs_leek_hex_out:
+    push ax
+    mov al, dl
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    pop ax
+    loop fs_leek_hex_loop
+    pop dx
+    pop cx
+    pop bx
+    pop ax
+    ret
+
 fs_allocate_data_lba:
     mov ax, 192
     xor dx, dx
@@ -960,7 +1586,7 @@ fs_allocate_next_entry:
     inc dx
     cmp dx, 128
     jb fs_allocate_sector_loop
-    cmp ax, 2880
+    cmp ax, 2699          ; 数据区上限：2699 以上是模块区与快照区
     jae fs_allocate_full
     clc
     ret
@@ -1032,6 +1658,8 @@ fs_parse_done_label:
     ret
 
 fs_ren:
+    call sec_need_user
+    jc fs_denied
     call fs_parse_two_paths
     call fs_resolve_parent
     jc fs_not_found
@@ -1052,6 +1680,8 @@ fs_ren:
     jmp fs_loop_prompt
 
 fs_copy:
+    call sec_need_user
+    jc fs_denied
     call fs_parse_two_paths
     call fs_resolve_parent
     jc fs_not_found
@@ -1225,15 +1855,18 @@ fs_write_lba:
 fs_welcome db 'DeePoint DPFS V0.0.10.000-261121-V',13,10,0
 fs_prompt_suffix db '> ',0
 fs_exit_msg db 'Leaving DPFS...',13,10,0
-fs_help_msg db 'ls pwd cd touch mkdir write cat leek ren copy del rmdir type sync diskinfo',13,10,'Examples: ren OLD.TXT NEW.TXT | copy A:\A.TXT A:\B.TXT',13,10,'leek <path>: Ctrl+S saves, Esc cancels | exit',13,10,0
+fs_help_msg db 'ls pwd cd touch mkdir write cat leek ren copy del rmdir type sync diskinfo',13,10,'Examples: ren OLD.TXT NEW.TXT | copy A:\A.TXT A:\B.TXT',13,10,'leek <path>: Ctrl+S saves, Esc cancels | exit',13,10,'Note: guest is read-only. Writes (touch/mkdir/write/leek/ren/copy/rm) need user+.',13,10,0
 fs_ok db 'OK',13,10,0
 fs_err_general db 'ERR_GENERAL',13,10,0
 fs_err_exists db 'ERR_EXISTS',13,10,0
 fs_err_not_found db 'File not found',13,10,0
 fs_err_no_space db 'ERR_NO_SPACE',13,10,0
 fs_err_disk db 'ERR_DISK_READ',13,10,0
-fs_leek_msg db 'leek editor: Ctrl+S saves, Esc cancels',13,10,0
-fs_leek_prompt db 'Replace file content (single-sector, max 509 bytes): ',0
+fs_leek_msg db 'leek editor: Left/Right/Home/End move, Ctrl+S saves, Esc cancels',13,10,0
+fs_leek_prompt db 'Single-sector editor, max 511 bytes: ',0
+%if LEEK_DIAG
+fs_leek_diag_prefix db 'KEY=',0
+%endif
 fs_cancel_msg db 'Cancelled',13,10,0
 fs_sync_msg db 'All DPFS writes are persistent.',13,10,0
 fs_diskinfo_msg db 'A: DPFS 1.44MB Floppy - directory and data sectors active',13,10,0
@@ -1268,6 +1901,13 @@ fs_work_cwd dw 0
 fs_entry_sector dw 0
 fs_entry_offset dw 0
 fs_selected_lba dw 0
+fs_edit_len dw 0
+fs_edit_pos dw 0
+fs_leek_start_row db 0
+fs_leek_start_col db 0
+fs_leek_cur_row db 0
+fs_leek_cur_col db 0
+fs_leek_pos_saved db 0
 fs_io_lba dw 0
 fs_io_buffer dw 0
 fs_io_cylinder db 0
